@@ -56,6 +56,29 @@ Inputs:
 | `templates.jsonl` | jobscript-harvester shapes, canonicalized (one JSON object per template: tree, per-node shape, constraint signature, demand weights) |
 | price snapshots | cloud-topology `aws/cmd/prices`, `google/cmd/prices` |
 
+## Extending it
+
+Three interfaces are the extension points for new experiments:
+
+- `match.Matcher` — a matching algorithm, registered in `match.Builders`.
+  Ships with `twostage` (production) and `exhaustive` (no-pruning
+  baseline); adapters for other solvers or schedulers register here.
+- `score.Grader` — produces the verdict vector for a cell. Ships with
+  `DemandGrader` (what the jobscript asked for); a grader that joins
+  container-image facts implements the same interface.
+- `score.Policy` — a dispatch policy, registered in `score.Policies`
+  (`min_cost`, `max_native`, `min_waste` built in).
+
+`matchbox bench` races every registered matcher on the same workload and
+fails loudly if any two disagree:
+
+```console
+$ matchbox bench -graph cloud-jgf.json -templates templates.jsonl -sample 0
+  exhaustive       2.312s    25.6M pairs/s  matched 15939260
+  twostage         1.021s    58.0M pairs/s  matched 15939260
+all matchers agree on every template
+```
+
 ## Packages
 
 - `pkg/caps` — accelerator name → compute capability, one table for both
@@ -63,8 +86,8 @@ Inputs:
 - `pkg/shapes` — canonical request trees: parser, per-node footprints,
   unconstrained (`*`) dimensions are elastic, never guessed.
 - `pkg/graph` — the composed JGF graph and price snapshots.
-- `pkg/match` — the two-stage matcher (prune, verify).
-- `pkg/score` — verdict ladders, multipliers, priced frontier collapse.
+- `pkg/match` — Matcher implementations (prune+verify, exhaustive).
+- `pkg/score` — Graders, verdict ladders, Policies, frontier collapse.
 
 ```console
 $ go test ./...

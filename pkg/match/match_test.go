@@ -31,8 +31,7 @@ func instance(cores, memMB, gpus int, cap string, efa bool) *graph.Instance {
 	return inst
 }
 
-// Stage 1 and stage 2 must agree on every cell of this grid.
-func TestStagesAgree(t *testing.T) {
+func testWorkload() ([]*graph.Instance, []*shapes.Template) {
 	instances := []*graph.Instance{
 		instance(8, 32768, 0, "", false),
 		instance(48, 1<<20, 8, "8.0", true),
@@ -46,9 +45,34 @@ func TestStagesAgree(t *testing.T) {
 		{NodeShape: "slot[1](core[1])",
 			Sig: shapes.Signature{Fabric: "required"}},
 	}
-	cols := NewColumns(instances)
+	return instances, templates
+}
+
+// Every registered matcher must return identical answers.
+func TestAllMatchersAgree(t *testing.T) {
+	instances, templates := testWorkload()
+	var matchers []Matcher
+	for name, build := range Builders {
+		m := build(instances)
+		if m.Name() != name {
+			t.Errorf("builder %q built a matcher named %q", name, m.Name())
+		}
+		matchers = append(matchers, m)
+	}
+	if len(matchers) < 2 {
+		t.Fatal("expected at least two registered matchers")
+	}
+	if d := Agreement(matchers, templates); d != 0 {
+		t.Fatalf("matchers disagree on %d templates", d)
+	}
+}
+
+// Stage 1 and stage 2 of the production matcher must agree cell by cell.
+func TestStagesAgree(t *testing.T) {
+	instances, templates := testWorkload()
+	m := NewTwoStage(instances)
 	for _, tpl := range templates {
-		mask := cols.Prune(tpl)
+		mask := m.Prune(tpl)
 		for i, inst := range instances {
 			exact, why := Embed(tpl, inst)
 			if exact != mask[i] {
@@ -64,11 +88,11 @@ func TestMatchCounts(t *testing.T) {
 		instance(8, 32768, 0, "", false),
 		instance(48, 1<<20, 8, "8.0", true),
 	}
-	cols := NewColumns(instances)
+	m := NewTwoStage(instances)
 	tpl := &shapes.Template{NodeShape: "slot[1](gpu[1])",
 		Sig: shapes.Signature{GPUVendor: "nvidia"}}
-	r := cols.Match(tpl)
-	if len(r.Survivors) != 1 || r.Pruned != 1 || r.Overturn != 0 {
-		t.Fatalf("got %+v", r)
+	got := m.Match(tpl)
+	if len(got) != 1 || got[0] != 1 || m.Pruned != 1 || m.Overturn != 0 {
+		t.Fatalf("got %v pruned=%d overturn=%d", got, m.Pruned, m.Overturn)
 	}
 }

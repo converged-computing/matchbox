@@ -36,7 +36,7 @@ func TestGPULadder(t *testing.T) {
 		{gpuInstance("v100", "7.0", 8, 48, 1 << 20), GPUFail},
 	}
 	for _, c := range cases {
-		if v := Grade(tpl, c.inst); v.GPU != c.want {
+		if v := (DemandGrader{}).Grade(tpl, c.inst); v.GPU != c.want {
 			t.Errorf("%s: gpu rung %d want %d", c.inst.ID, v.GPU, c.want)
 		}
 	}
@@ -45,7 +45,7 @@ func TestGPULadder(t *testing.T) {
 func TestCoresLadderAndWaste(t *testing.T) {
 	tpl := &shapes.Template{NodeShape: "slot[1](core[12])"}
 	inst := gpuInstance("x", "8.0", 0, 8, 1<<20) // 8 cores, 16 threads
-	v := Grade(tpl, inst)
+	v := (DemandGrader{}).Grade(tpl, inst)
 	if v.Cores != CoresSMT {
 		t.Fatalf("12 cores on 8c/16t should be SMT rung, got %d", v.Cores)
 	}
@@ -55,7 +55,7 @@ func TestCoresLadderAndWaste(t *testing.T) {
 
 	// elastic request: fits everywhere, contributes no waste
 	tpl = &shapes.Template{NodeShape: "slot[*](core[*])"}
-	v = Grade(tpl, inst)
+	v = (DemandGrader{}).Grade(tpl, inst)
 	if v.Cores != CoresFit || v.WasteCores != 0 {
 		t.Fatalf("unconstrained request: %+v", v)
 	}
@@ -66,7 +66,7 @@ func TestNativeExcludesUpgraded(t *testing.T) {
 		NodeShape: "slot[1](gpu[1])",
 		Sig:       shapes.Signature{GPUVendor: "nvidia", GPUFloor: "8.6"},
 	}
-	v := Grade(tpl, gpuInstance("l4", "8.9", 4, 24, 1<<20))
+	v := (DemandGrader{}).Grade(tpl, gpuInstance("l4", "8.9", 4, 24, 1<<20))
 	if v.Perf() != 1.0 {
 		t.Fatalf("upgraded perf should be 1.0, got %v", v.Perf())
 	}
@@ -78,16 +78,16 @@ func TestNativeExcludesUpgraded(t *testing.T) {
 func TestFabricLadder(t *testing.T) {
 	tpl := &shapes.Template{NodeShape: "slot[1](core[1])", Multinode: true}
 	inst := gpuInstance("x", "", 0, 8, 1<<20)
-	if v := Grade(tpl, inst); v.Fabric != FabricTCP {
+	if v := (DemandGrader{}).Grade(tpl, inst); v.Fabric != FabricTCP {
 		t.Fatalf("multinode without EFA should be TCP rung, got %d", v.Fabric)
 	}
 	inst.EFA = true
-	if v := Grade(tpl, inst); v.Fabric != FabricBest {
+	if v := (DemandGrader{}).Grade(tpl, inst); v.Fabric != FabricBest {
 		t.Fatal("EFA should be the best rung")
 	}
 	tpl.Sig.Fabric = "required"
 	inst.EFA = false
-	if v := Grade(tpl, inst); v.Fabric != FabricFail {
+	if v := (DemandGrader{}).Grade(tpl, inst); v.Fabric != FabricFail {
 		t.Fatal("hard fabric requirement without EFA must fail")
 	}
 }

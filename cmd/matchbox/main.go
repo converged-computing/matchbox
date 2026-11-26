@@ -1,9 +1,15 @@
 // Command matchbox matches request templates against the composed cloud
 // graph and scores every match as a priced performance frontier.
 //
-//	matchbox match    -graph cloud-jgf.json -templates templates.jsonl
+//	matchbox match    -graph cloud-jgf.json -templates templates.jsonl \
+//	                  [-matcher twostage]
 //	matchbox frontier -graph cloud-jgf.json -templates templates.jsonl \
 //	                  -prices topology/prices -out frontiers.jsonl
+//	matchbox bench    -graph cloud-jgf.json -templates templates.jsonl \
+//	                  [-sample 2000]
+//
+// bench runs every registered matching algorithm on the same workload,
+// reports wall time, and verifies they return identical answers.
 package main
 
 import (
@@ -12,7 +18,9 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math/rand"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/converged-computing/matchbox/pkg/graph"
@@ -24,7 +32,7 @@ import (
 func main() {
 	log.SetFlags(0)
 	if len(os.Args) < 2 {
-		log.Fatal("usage: matchbox <match|frontier> [flags]")
+		log.Fatal("usage: matchbox <match|frontier|bench> [flags]")
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
@@ -33,6 +41,10 @@ func main() {
 		"request templates (JSONL)")
 	pricesDir := fs.String("prices", "", "directory of price snapshots")
 	out := fs.String("out", "", "output file (frontier: JSONL)")
+	matcherName := fs.String("matcher", "twostage",
+		"matching algorithm (see bench for the list)")
+	sample := fs.Int("sample", 2000,
+		"bench: how many templates to race (0 = all)")
 	fs.Parse(args)
 
 	instances, err := graph.Load(*graphPath)
@@ -55,30 +67,37 @@ func main() {
 
 	switch cmd {
 	case "match":
-		runMatch(templates, instances)
+		runMatch(templates, instances, *matcherName)
 	case "frontier":
 		runFrontier(templates, instances, *out)
+	case "bench":
+		runBench(templates, instances, *sample)
 	default:
 		log.Fatalf("unknown command %q", cmd)
 	}
 }
 
-func runMatch(templates []*shapes.Template, instances []*graph.Instance) {
-	cols := match.NewColumns(instances)
+func runMatch(templates []*shapes.Template, instances []*graph.Instance,
+	matcherName string) {
+	build, ok := match.Builders[matcherName]
+	if !ok {
+		log.Fatalf("unknown matcher %q (have: %v)", matcherName,
+			matcherNames())
+	}
+	m := build(instances)
 	t0 := time.Now()
-	var pruned, survivors, overturned int
+	matched := 0
 	for _, t := range templates {
-		r := cols.Match(t)
-		pruned += r.Pruned
-		overturned += r.Overturn
-		survivors += len(r.Survivors)
+		matched += len(m.Match(t))
 	}
 	elapsed := time.Since(t0)
 	pairs := len(templates) * len(instances)
-	fmt.Printf("pairs %d: pruned %d (%.1f%%), matched %d, "+
-		"exact stage overturned %d\n", pairs, pruned,
-		100*float64(pruned)/float64(pairs), survivors, overturned)
-	fmt.Printf("prune+verify wall time %s (%.1fM pairs/s)\n", elapsed,
+	fmt.Printf("%s: pairs %d, matched %d", m.Name(), pairs, matched)
+	if ts, ok := m.(*match.TwoStage); ok {
+		fmt.Printf(", pruned %d (%.1f%%), exact stage overturned %d",
+			ts.Pruned, 100*float64(ts.Pruned)/float64(pairs), ts.Overturn)
+	}
+	fmt.Printf("\nwall time %s (%.1fM pairs/s)\n", elapsed,
 		float64(pairs)/elapsed.Seconds()/1e6)
 }
 
@@ -95,12 +114,68 @@ func runFrontier(templates []*shapes.Template,
 	w := bufio.NewWriter(f)
 	defer w.Flush()
 	enc := json.NewEncoder(w)
+	grader := score.DemandGrader{}
+	policies := make([]score.Policy, 0, len(score.Policies))
+	for _, name := range policyNames() {
+		policies = append(policies, score.Policies[name])
+	}
 	t0 := time.Now()
 	for _, t := range templates {
-		if err := enc.Encode(score.Collapse(t, instances)); err != nil {
+		fr := score.Collapse(t, instances, grader, policies...)
+		if err := enc.Encode(fr); err != nil {
 			log.Fatal(err)
 		}
 	}
-	fmt.Printf("wrote %d frontiers to %s in %s\n", len(templates), out,
-		time.Since(t0))
+	fmt.Printf("wrote %d frontiers to %s in %s (grader %s, policies %v)\n",
+		len(templates), out, time.Since(t0), grader.Name(), policyNames())
+}
+
+func runBench(templates []*shapes.Template, instances []*graph.Instance,
+	sample int) {
+	if sample > 0 && sample < len(templates) {
+		r := rand.New(rand.NewSource(7))
+		r.Shuffle(len(templates), func(i, j int) {
+			templates[i], templates[j] = templates[j], templates[i]
+		})
+		templates = templates[:sample]
+		fmt.Printf("racing on a sample of %d templates\n", sample)
+	}
+	var matchers []match.Matcher
+	for _, name := range matcherNames() {
+		matchers = append(matchers, match.Builders[name](instances))
+	}
+	for _, m := range matchers {
+		t0 := time.Now()
+		matched := 0
+		for _, t := range templates {
+			matched += len(m.Match(t))
+		}
+		elapsed := time.Since(t0)
+		pairs := len(templates) * len(instances)
+		fmt.Printf("  %-12s %10s  %6.1fM pairs/s  matched %d\n", m.Name(),
+			elapsed.Round(time.Millisecond),
+			float64(pairs)/elapsed.Seconds()/1e6, matched)
+	}
+	if d := match.Agreement(matchers, templates); d != 0 {
+		log.Fatalf("MATCHERS DISAGREE on %d templates", d)
+	}
+	fmt.Println("all matchers agree on every template")
+}
+
+func matcherNames() []string {
+	names := make([]string, 0, len(match.Builders))
+	for n := range match.Builders {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func policyNames() []string {
+	names := make([]string, 0, len(score.Policies))
+	for n := range score.Policies {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
 }

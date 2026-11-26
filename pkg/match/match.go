@@ -1,18 +1,18 @@
-// Package match answers "which instances can serve this request?" in two
-// stages, the way the method section describes:
+// Package match answers "which instances can serve this request?".
 //
-//  1. Prune: every request decomposes into local per-resource predicates
-//     (enough cores, enough memory, enough GPUs at a capability floor,
-//     fabric present, architecture), evaluated over flat columns of all
-//     instances at once. Most candidates die here, cheaply.
-//  2. Verify: survivors get an exact embedding of the request's per-node
-//     tree into the instance's containment subtree. Slots are virtual
-//     bundles (Flux semantics): a slot binds its children as a unit, and
-//     bundles pack into the instance's physical pools with integer
-//     multiplicities.
+// Matching algorithms implement Matcher, so experiments can swap and race
+// them (see Builders). Two ship with the package:
 //
-// The two stages must agree wherever both claim a verdict; Disagree
-// counts cells where they do not (a bug in one of them if ever nonzero).
+//   - TwoStage, the production matcher: PRUNE with local per-resource
+//     predicates evaluated over flat columns of all instances at once,
+//     then VERIFY survivors with an exact embedding of the request's
+//     per-node tree into the instance's containment subtree. Slots are
+//     virtual bundles (Flux semantics) packed into physical pools with
+//     integer multiplicities.
+//   - Exhaustive, the ablation baseline: exact embedding against every
+//     instance, no pruning.
+//
+// Every Matcher must return the same answer set; Agreement checks that.
 package match
 
 import (
@@ -21,22 +21,67 @@ import (
 	"github.com/converged-computing/matchbox/pkg/shapes"
 )
 
-// Columns hold the pruning predicate inputs for a set of instances,
-// extracted once and reused for every request.
-type Columns struct {
+// Matcher is one matching algorithm, bound to a set of instances at
+// construction so implementations can precompute whatever they need.
+// Match returns the indices (into that instance set) that can serve the
+// request, in ascending order.
+type Matcher interface {
+	Name() string
+	Match(t *shapes.Template) []int
+}
+
+// Builder constructs a Matcher for an instance set.
+type Builder func(instances []*graph.Instance) Matcher
+
+// Builders registers every known matching algorithm by name, so commands
+// and experiments can select or enumerate them. Register future
+// algorithms (other solvers, scheduler adapters) here.
+var Builders = map[string]Builder{
+	"twostage":   func(in []*graph.Instance) Matcher { return NewTwoStage(in) },
+	"exhaustive": func(in []*graph.Instance) Matcher { return NewExhaustive(in) },
+}
+
+// ---------------------------------------------------------------- TwoStage
+
+// TwoStage prunes with columnar local predicates, then exactly verifies
+// the survivors. Stats accumulate over Match calls.
+type TwoStage struct {
 	Instances []*graph.Instance
+	Pruned    int // candidates removed by stage 1
+	Overturn  int // stage-1 survivors rejected by stage 2
 }
 
-// NewColumns prepares pruning columns for the instances.
-func NewColumns(instances []*graph.Instance) *Columns {
-	return &Columns{Instances: instances}
+// NewTwoStage builds the production two-stage matcher.
+func NewTwoStage(instances []*graph.Instance) *TwoStage {
+	return &TwoStage{Instances: instances}
 }
 
-// Prune runs stage 1: a bitmask over instances, true = survives pruning.
-func (c *Columns) Prune(t *shapes.Template) []bool {
+// Name implements Matcher.
+func (m *TwoStage) Name() string { return "twostage" }
+
+// Match implements Matcher.
+func (m *TwoStage) Match(t *shapes.Template) []int {
 	f := t.Floors()
-	out := make([]bool, len(c.Instances))
-	for i, inst := range c.Instances {
+	var out []int
+	for i, inst := range m.Instances {
+		if !prune(t, f, inst) {
+			m.Pruned++
+			continue
+		}
+		if ok, _ := Embed(t, inst); !ok {
+			m.Overturn++
+			continue
+		}
+		out = append(out, i)
+	}
+	return out
+}
+
+// Prune runs only stage 1: a bitmask over instances, true = survives.
+func (m *TwoStage) Prune(t *shapes.Template) []bool {
+	f := t.Floors()
+	out := make([]bool, len(m.Instances))
+	for i, inst := range m.Instances {
 		out[i] = prune(t, f, inst)
 	}
 	return out
@@ -81,11 +126,40 @@ func anyAtLeast(have []string, want string) bool {
 	return false
 }
 
+// -------------------------------------------------------------- Exhaustive
+
+// Exhaustive embeds against every instance with no pruning: the ablation
+// baseline that measures what the prefilter is worth.
+type Exhaustive struct {
+	Instances []*graph.Instance
+}
+
+// NewExhaustive builds the no-pruning baseline matcher.
+func NewExhaustive(instances []*graph.Instance) *Exhaustive {
+	return &Exhaustive{Instances: instances}
+}
+
+// Name implements Matcher.
+func (m *Exhaustive) Name() string { return "exhaustive" }
+
+// Match implements Matcher.
+func (m *Exhaustive) Match(t *shapes.Template) []int {
+	var out []int
+	for i, inst := range m.Instances {
+		if ok, _ := Embed(t, inst); ok {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// ------------------------------------------------------------------ Embed
+
 // Reason says which resource an embedding failed on (empty = embedded).
 type Reason string
 
-// Embed runs stage 2: exact embedding of the request's per-node tree into
-// one instance subtree, consuming physical pools with multiplicities.
+// Embed is the exact stage: embed the request's per-node tree into one
+// instance subtree, consuming physical pools with multiplicities.
 func Embed(t *shapes.Template, inst *graph.Instance) (bool, Reason) {
 	if t.Sig.Arch != "" && t.Sig.Arch != inst.Arch {
 		return false, "arch"
@@ -131,28 +205,32 @@ func Embed(t *shapes.Template, inst *graph.Instance) (bool, Reason) {
 	return true, ""
 }
 
-// Result is the outcome of matching one template against all instances.
-type Result struct {
-	Survivors []int // instance indices that passed both stages
-	Pruned    int   // removed by stage 1
-	Overturn  int   // survivors of stage 1 that stage 2 rejected
+// -------------------------------------------------------------- Agreement
+
+// Agreement runs every matcher on every template and counts cells where
+// any matcher disagrees with the first. Zero disagreements or a bug.
+func Agreement(matchers []Matcher, templates []*shapes.Template) int {
+	disagree := 0
+	for _, t := range templates {
+		ref := matchers[0].Match(t)
+		for _, m := range matchers[1:] {
+			got := m.Match(t)
+			if !equalInts(ref, got) {
+				disagree++
+			}
+		}
+	}
+	return disagree
 }
 
-// Match runs both stages for one template.
-func (c *Columns) Match(t *shapes.Template) Result {
-	mask := c.Prune(t)
-	res := Result{}
-	for i, ok := range mask {
-		if !ok {
-			res.Pruned++
-			continue
-		}
-		good, _ := Embed(t, c.Instances[i])
-		if !good {
-			res.Overturn++
-			continue
-		}
-		res.Survivors = append(res.Survivors, i)
+func equalInts(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	return res
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
