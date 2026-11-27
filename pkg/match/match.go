@@ -30,15 +30,21 @@ type Matcher interface {
 	Match(t *shapes.Template) []int
 }
 
-// Builder constructs a Matcher for an instance set.
-type Builder func(instances []*graph.Instance) Matcher
+// Builder constructs a Matcher for an instance set. A builder may fail
+// when its algorithm needs something external (a worker process, a
+// solver binary) that this machine does not have.
+type Builder func(instances []*graph.Instance) (Matcher, error)
 
 // Builders registers every known matching algorithm by name, so commands
 // and experiments can select or enumerate them. Register future
 // algorithms (other solvers, scheduler adapters) here.
 var Builders = map[string]Builder{
-	"twostage":   func(in []*graph.Instance) Matcher { return NewTwoStage(in) },
-	"exhaustive": func(in []*graph.Instance) Matcher { return NewExhaustive(in) },
+	"twostage": func(in []*graph.Instance) (Matcher, error) {
+		return NewTwoStage(in), nil
+	},
+	"exhaustive": func(in []*graph.Instance) (Matcher, error) {
+		return NewExhaustive(in), nil
+	},
 }
 
 // ---------------------------------------------------------------- TwoStage

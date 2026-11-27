@@ -48,19 +48,26 @@ func testWorkload() ([]*graph.Instance, []*shapes.Template) {
 	return instances, templates
 }
 
-// Every registered matcher must return identical answers.
+// Every registered matcher must return identical answers. External
+// baseline workers join the race when their interpreter and libraries
+// are installed, and are skipped (loudly) when not.
 func TestAllMatchersAgree(t *testing.T) {
+	t.Setenv("MATCHBOX_BASELINES", "../../baselines")
 	instances, templates := testWorkload()
 	var matchers []Matcher
 	for name, build := range Builders {
-		m := build(instances)
+		m, err := build(instances)
+		if err != nil {
+			t.Logf("skipping %s: %v", name, err)
+			continue
+		}
 		if m.Name() != name {
 			t.Errorf("builder %q built a matcher named %q", name, m.Name())
 		}
 		matchers = append(matchers, m)
 	}
-	if len(matchers) < 2 {
-		t.Fatal("expected at least two registered matchers")
+	if len(matchers) < 3 {
+		t.Fatal("expected at least the three native matchers")
 	}
 	if d := Agreement(matchers, templates); d != 0 {
 		t.Fatalf("matchers disagree on %d templates", d)

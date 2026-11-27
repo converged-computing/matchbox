@@ -8,8 +8,8 @@ import (
 )
 
 func init() {
-	Builders["quotient"] = func(in []*graph.Instance) Matcher {
-		return NewQuotient(in)
+	Builders["quotient"] = func(in []*graph.Instance) (Matcher, error) {
+		return NewQuotient(in), nil
 	}
 }
 

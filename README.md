@@ -79,6 +79,8 @@ wrote 32078 relaxation rows to relax.jsonl in 864ms
 
 `frontier` and `relax` run on the quotient and accept `-verify`, which
 re-runs the naive per-instance path and requires exact agreement.
+`matchbox export -out export.json` writes the instance set and template
+floors/signatures in the wire form the baseline workers consume.
 
 `relax` measures the cost of specificity: for every request it drops each
 constraint (exact GPU model, GPU vendor, fabric requirement, CPU
@@ -101,7 +103,8 @@ Three interfaces are the extension points for new experiments:
 
 - `match.Matcher` — a matching algorithm, registered in `match.Builders`.
   Ships with `quotient` (production: class-compressed), `twostage`
-  (per-instance prune + verify), and `exhaustive` (no-pruning baseline);
+  (per-instance prune + verify), `exhaustive` (no-pruning baseline), and
+  two external baselines (`duckdb`, `vf2` — see Baselines below);
   adapters for other solvers or schedulers register here.
 - `score.Grader` — produces the verdict vector for a cell. Ships with
   `DemandGrader` (what the jobscript asked for); a grader that joins
@@ -109,8 +112,9 @@ Three interfaces are the extension points for new experiments:
 - `score.Policy` — a dispatch policy, registered in `score.Policies`
   (`min_cost`, `max_native`, `min_waste` built in).
 
-`matchbox bench` races every registered matcher on the same workload and
-fails loudly if any two disagree:
+`matchbox bench` races the chosen matchers (`-matchers`, default the
+three native ones) on the same workload and fails loudly if any two
+disagree:
 
 ```console
 $ matchbox bench -graph cloud-jgf.json -templates templates.jsonl -sample 0
@@ -119,6 +123,50 @@ $ matchbox bench -graph cloud-jgf.json -templates templates.jsonl -sample 0
   twostage          996ms    59.5M pairs/s  matched 15939260
 all matchers agree on every template
 ```
+
+## Baselines
+
+Two external engines implement the same match relation independently and
+plug in as matchers (worker processes in `baselines/`, speaking JSONL;
+`pip install duckdb igraph`). Racing them answers "fast compared to
+what?" and cross-checks our matchers against code that shares nothing
+with this repository.
+
+- `duckdb` — the match relation as relational queries: one parameterized
+  DuckDB query per request over instance and gpu-child tables.
+- `vf2` — each (request, instance) pair encoded as labelled-star
+  subgraph isomorphism, solved by igraph's VF2 (C implementation).
+
+```console
+$ matchbox bench ... -sample 0 -matchers quotient,duckdb
+  quotient          358ms   165.6M pairs/s  matched 15939260
+  duckdb        1m17.544s     0.8M pairs/s  matched 15939260
+all matchers agree on every template
+
+$ matchbox bench ... -sample 200 -matchers exhaustive,quotient,twostage,duckdb,vf2
+  exhaustive         10ms    38.2M pairs/s  matched 91178
+  quotient            4ms    97.0M pairs/s  matched 91178
+  twostage            4ms    83.5M pairs/s  matched 91178
+  duckdb            416ms     0.9M pairs/s  matched 91178
+  vf2              1.882s     0.2M pairs/s  matched 91178
+all matchers agree on every template
+```
+
+Per request, that is ~2.4 ms (DuckDB, matching only) and ~9.4 ms (VF2,
+matching only) against the quotient engine's ~60 µs for a *complete
+priced frontier*. Batch mode: `matchbox export` writes the match inputs,
+and `baselines/duckdb_join.py` computes all 59.2M pairs as one SQL join —
+3.1 s as naively phrased, 465 ms after the reasonable hand optimization
+(precompute gpu-eligible sums per distinct vendor/floor combination,
+which is the quotient idea rediscovered in SQL); both return exactly
+15,939,260 pairs. Subgraph isomorphism needs more help: counts must
+become unit vertices, and ordered constraints (capability floors, arch
+wildcards, memory quantities) must be pre-resolved into labels because
+iso has only label equality. Worse, VF2 cannot refuse a
+one-core-short pair in reasonable time — refusal is factorial in the
+pool size (34 s to refuse an 11-core request on a 10-core target;
+`baselines/vf2_blowup.py` measures it) — so the `vf2` worker carries the
+label-counting precheck that the Glasgow solver performs natively.
 
 ## Packages
 

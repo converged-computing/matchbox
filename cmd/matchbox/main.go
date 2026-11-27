@@ -28,6 +28,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,6 +55,9 @@ func main() {
 		"matching algorithm (see bench for the list)")
 	sample := fs.Int("sample", 2000,
 		"bench: how many templates to race (0 = all)")
+	matchers := fs.String("matchers", "exhaustive,quotient,twostage",
+		"bench: comma-separated matchers to race (external baselines: "+
+			"duckdb, vf2)")
 	verify := fs.Bool("verify", false,
 		"frontier/relax: also run the naive per-instance path and require "+
 			"exact agreement")
@@ -85,7 +89,9 @@ func main() {
 	case "relax":
 		runRelax(templates, instances, *out, *verify)
 	case "bench":
-		runBench(templates, instances, *sample)
+		runBench(templates, instances, *sample, *matchers)
+	case "export":
+		runExport(templates, instances, *out)
 	default:
 		log.Fatalf("unknown command %q", cmd)
 	}
@@ -98,7 +104,10 @@ func runMatch(templates []*shapes.Template, instances []*graph.Instance,
 		log.Fatalf("unknown matcher %q (have: %v)", matcherName,
 			matcherNames())
 	}
-	m := build(instances)
+	m, err := build(instances)
+	if err != nil {
+		log.Fatal(err)
+	}
 	t0 := time.Now()
 	matched := 0
 	for _, t := range templates {
@@ -265,7 +274,7 @@ func frontiersAgree(a, b score.Frontier) bool {
 }
 
 func runBench(templates []*shapes.Template, instances []*graph.Instance,
-	sample int) {
+	sample int, names string) {
 	if sample > 0 && sample < len(templates) {
 		r := rand.New(rand.NewSource(7))
 		r.Shuffle(len(templates), func(i, j int) {
@@ -275,8 +284,16 @@ func runBench(templates []*shapes.Template, instances []*graph.Instance,
 		fmt.Printf("racing on a sample of %d templates\n", sample)
 	}
 	var matchers []match.Matcher
-	for _, name := range matcherNames() {
-		matchers = append(matchers, match.Builders[name](instances))
+	for _, name := range strings.Split(names, ",") {
+		build, ok := match.Builders[strings.TrimSpace(name)]
+		if !ok {
+			log.Fatalf("unknown matcher %q (have: %v)", name, matcherNames())
+		}
+		m, err := build(instances)
+		if err != nil {
+			log.Fatal(err)
+		}
+		matchers = append(matchers, m)
 	}
 	for _, m := range matchers {
 		t0 := time.Now()
@@ -294,6 +311,31 @@ func runBench(templates []*shapes.Template, instances []*graph.Instance,
 		log.Fatalf("MATCHERS DISAGREE on %d templates", d)
 	}
 	fmt.Println("all matchers agree on every template")
+}
+
+// runExport writes the instance set and template floors/signatures in
+// the baseline worker wire form, so external experiments (the one-shot
+// DuckDB join, other solvers) can consume the exact same match inputs.
+func runExport(templates []*shapes.Template, instances []*graph.Instance,
+	out string) {
+	if out == "" {
+		log.Fatal("-out is required for export")
+	}
+	ip, rp := match.Payloads(instances, templates)
+	f, err := os.Create(out)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"instances": ip, "templates": rp,
+	}); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("wrote %d instances and %d templates to %s\n",
+		len(ip), len(rp), out)
 }
 
 func matcherNames() []string {
