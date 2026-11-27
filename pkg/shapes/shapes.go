@@ -37,7 +37,8 @@ type Template struct {
 	Repos     int            `json:"n_repos"`
 	Managers  map[string]int `json:"managers"`
 
-	nodes []*Node // parsed NodeShape, cached by Floors
+	nodes  []*Node // parsed NodeShape, cached by Floors
+	floors *Floors // memoized footprint, cached by Floors
 }
 
 // Node is one vertex of a parsed canonical tree.
@@ -172,7 +173,12 @@ type Floors struct {
 }
 
 // Floors computes the per-node footprint of the template's node shape.
+// The result is memoized: the tree is immutable after parse, and the
+// grader calls this once per (template, instance) pair.
 func (t *Template) Floors() Floors {
+	if t.floors != nil {
+		return *t.floors
+	}
 	var f Floors
 	if t.nodes == nil {
 		t.nodes, _ = Parse(t.NodeShape)
@@ -195,5 +201,6 @@ func (t *Template) Floors() Floors {
 		}
 	}
 	walk(t.nodes, 1, false)
+	t.floors = &f
 	return f
 }

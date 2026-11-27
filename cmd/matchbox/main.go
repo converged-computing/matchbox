@@ -26,7 +26,10 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"runtime"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/converged-computing/matchbox/pkg/graph"
@@ -51,6 +54,9 @@ func main() {
 		"matching algorithm (see bench for the list)")
 	sample := fs.Int("sample", 2000,
 		"bench: how many templates to race (0 = all)")
+	verify := fs.Bool("verify", false,
+		"frontier/relax: also run the naive per-instance path and require "+
+			"exact agreement")
 	fs.Parse(args)
 
 	instances, err := graph.Load(*graphPath)
@@ -75,9 +81,9 @@ func main() {
 	case "match":
 		runMatch(templates, instances, *matcherName)
 	case "frontier":
-		runFrontier(templates, instances, *out)
+		runFrontier(templates, instances, *out, *verify)
 	case "relax":
-		runRelax(templates, instances, *out)
+		runRelax(templates, instances, *out, *verify)
 	case "bench":
 		runBench(templates, instances, *sample)
 	default:
@@ -109,8 +115,15 @@ func runMatch(templates []*shapes.Template, instances []*graph.Instance,
 		float64(pairs)/elapsed.Seconds()/1e6)
 }
 
+// frontierBody is the cached, pre-encoded part of a frontier: every
+// template in a grading-key group shares it byte for byte.
+type frontierBody struct {
+	Curve json.RawMessage `json:"curve"`
+	Picks json.RawMessage `json:"picks"`
+}
+
 func runFrontier(templates []*shapes.Template,
-	instances []*graph.Instance, out string) {
+	instances []*graph.Instance, out string, verify bool) {
 	if out == "" {
 		log.Fatal("-out is required for frontier")
 	}
@@ -127,15 +140,128 @@ func runFrontier(templates []*shapes.Template,
 	for _, name := range policyNames() {
 		policies = append(policies, score.Policies[name])
 	}
+
 	t0 := time.Now()
-	for _, t := range templates {
-		fr := score.Collapse(t, instances, grader, policies...)
-		if err := enc.Encode(fr); err != nil {
+	compiled := score.NewCompiled(instances, grader, policies...)
+	build := time.Since(t0)
+
+	type outRow struct {
+		TemplateID string          `json:"template_id"`
+		Curve      json.RawMessage `json:"curve"`
+		Picks      json.RawMessage `json:"picks"`
+	}
+
+	t1 := time.Now()
+	// one representative template per demand key, in first-seen order
+	keyIdx := map[string]int{}
+	var reps []*shapes.Template
+	rowKey := make([]int, len(templates))
+	for i, t := range templates {
+		k := score.GradeKey(t)
+		idx, ok := keyIdx[k]
+		if !ok {
+			idx = len(reps)
+			keyIdx[k] = idx
+			reps = append(reps, t)
+		}
+		rowKey[i] = idx
+	}
+
+	// collapse + encode each unique key once, in parallel; classes are
+	// read-only and representatives are disjoint, so this is race-free
+	bodies := make([]frontierBody, len(reps))
+	var gradeNS atomic.Int64
+	var wg sync.WaitGroup
+	work := make(chan int)
+	for w := 0; w < runtime.GOMAXPROCS(0); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range work {
+				tc := time.Now()
+				fr := compiled.CollapseNew(reps[idx])
+				gradeNS.Add(int64(time.Since(tc)))
+				curve, err := json.Marshal(fr.Curve)
+				if err != nil {
+					log.Fatal(err)
+				}
+				picks, err := json.Marshal(fr.Picks)
+				if err != nil {
+					log.Fatal(err)
+				}
+				bodies[idx] = frontierBody{curve, picks}
+			}
+		}()
+	}
+	for idx := range reps {
+		work <- idx
+	}
+	close(work)
+	wg.Wait()
+
+	for i, t := range templates {
+		b := bodies[rowKey[i]]
+		if err := enc.Encode(outRow{t.ID, b.Curve, b.Picks}); err != nil {
 			log.Fatal(err)
 		}
 	}
+	total := time.Since(t1)
 	fmt.Printf("wrote %d frontiers to %s in %s (grader %s, policies %v)\n",
-		len(templates), out, time.Since(t0), grader.Name(), policyNames())
+		len(templates), out, total, grader.Name(), policyNames())
+	fmt.Printf("quotient: %d instances -> %d classes, %d templates -> %d "+
+		"demand keys (compile %s)\n", len(instances), len(compiled.Classes),
+		len(templates), len(reps), build)
+	fmt.Printf("new-request latency: %s per frontier, single-threaded "+
+		"(grade %d classes + collapse + picks)\n",
+		(time.Duration(gradeNS.Load()) /
+			time.Duration(len(reps))).Round(time.Nanosecond),
+		len(compiled.Classes))
+
+	if verify {
+		t2 := time.Now()
+		bad := 0
+		for _, t := range templates {
+			naive := score.Collapse(t, instances, grader, policies...)
+			got := compiled.Collapse(t)
+			if !frontiersAgree(got, naive) {
+				bad++
+				if bad <= 3 {
+					fmt.Printf("DISAGREE %s\n  compiled %+v\n  naive    %+v\n",
+						t.ID, got, naive)
+				}
+			}
+		}
+		if bad > 0 {
+			log.Fatalf("VERIFY FAILED: %d of %d frontiers disagree",
+				bad, len(templates))
+		}
+		fmt.Printf("verify: compiled == naive on all %d templates "+
+			"(naive took %s)\n", len(templates), time.Since(t2))
+	}
+}
+
+// frontiersAgree compares every number of two frontiers. Instance IDs
+// are allowed to differ only where prices tie exactly, so they are not
+// compared; everything a consumer computes with is.
+func frontiersAgree(a, b score.Frontier) bool {
+	if len(a.Curve) != len(b.Curve) || len(a.Picks) != len(b.Picks) {
+		return false
+	}
+	for i := range a.Curve {
+		if a.Curve[i].Level != b.Curve[i].Level ||
+			a.Curve[i].Fleet != b.Curve[i].Fleet ||
+			a.Curve[i].USDPerPerf != b.Curve[i].USDPerPerf {
+			return false
+		}
+	}
+	for name, bp := range b.Picks {
+		ap := a.Picks[name]
+		if ap == nil || ap.USDHr != bp.USDHr || ap.Perf != bp.Perf ||
+			ap.Waste != bp.Waste {
+			return false
+		}
+	}
+	return true
 }
 
 func runBench(templates []*shapes.Template, instances []*graph.Instance,

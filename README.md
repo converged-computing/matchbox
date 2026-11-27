@@ -25,6 +25,31 @@ cluster to the scheduler.
    multiplicities. The two stages must agree wherever both claim a
    verdict; disagreement counts are reported, not hidden.
 
+## The quotient
+
+Every predicate above reads only a handful of fields from each side. Two
+instances that agree on those fields — architecture, EFA, and the multiset
+of core/memory/gpu children — are indistinguishable to every request and
+can differ only in price; since every dispatch policy tie-breaks through
+price, the cheapest member answers for all of them. Two requests that
+agree on their floors and signature are indistinguishable to every
+instance. So the match relation factors through quotient maps on both
+sides, and matchbox computes it on the quotient: verdict-equivalence
+classes of instances (`graph.Classes`) times demand keys of requests
+(`score.GradeKey`), with answers fanned back out by bookkeeping.
+
+Measured on the real workload (32,078 request templates x 1,847 instance
+types): the fleet collapses to **546 classes**, the templates to **20,456
+demand keys**, and work drops from O(templates x instances) to
+O(keys x classes). The full priced-frontier job goes from 5.9 s to
+**372 ms** (verified identical output, `-verify`), the relaxation sweep
+from 5.6 s to **864 ms**, and a *never-seen* request gets its complete
+priced frontier — grade 546 classes, build the curve, run three policies —
+in about **60 µs single-threaded**. The quotient also absorbs fleet
+growth: adding a region or zone duplicates instance types, which adds
+class members, not classes, so dispatch latency stays flat as the graph
+multiplies.
+
 ## How it scores
 
 Each surviving cell is a verdict vector, one ordered ladder per dimension
@@ -49,8 +74,11 @@ $ matchbox frontier -graph cloud-jgf.json -templates templates.jsonl \
 
 $ matchbox relax -graph cloud-jgf.json -templates templates.jsonl \
     -prices topology/prices -out relax.jsonl
-wrote 32078 relaxation rows to relax.jsonl in 5.6s
+wrote 32078 relaxation rows to relax.jsonl in 864ms
 ```
+
+`frontier` and `relax` run on the quotient and accept `-verify`, which
+re-runs the naive per-instance path and requires exact agreement.
 
 `relax` measures the cost of specificity: for every request it drops each
 constraint (exact GPU model, GPU vendor, fabric requirement, CPU
@@ -72,8 +100,9 @@ Inputs:
 Three interfaces are the extension points for new experiments:
 
 - `match.Matcher` — a matching algorithm, registered in `match.Builders`.
-  Ships with `twostage` (production) and `exhaustive` (no-pruning
-  baseline); adapters for other solvers or schedulers register here.
+  Ships with `quotient` (production: class-compressed), `twostage`
+  (per-instance prune + verify), and `exhaustive` (no-pruning baseline);
+  adapters for other solvers or schedulers register here.
 - `score.Grader` — produces the verdict vector for a cell. Ships with
   `DemandGrader` (what the jobscript asked for); a grader that joins
   container-image facts implements the same interface.
@@ -85,8 +114,9 @@ fails loudly if any two disagree:
 
 ```console
 $ matchbox bench -graph cloud-jgf.json -templates templates.jsonl -sample 0
-  exhaustive       2.312s    25.6M pairs/s  matched 15939260
-  twostage         1.021s    58.0M pairs/s  matched 15939260
+  exhaustive       2.104s    28.2M pairs/s  matched 15939260
+  quotient          455ms   130.1M pairs/s  matched 15939260
+  twostage          996ms    59.5M pairs/s  matched 15939260
 all matchers agree on every template
 ```
 
