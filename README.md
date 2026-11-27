@@ -46,7 +46,18 @@ prune+verify wall time 1.13s (52.4M pairs/s)
 
 $ matchbox frontier -graph cloud-jgf.json -templates templates.jsonl \
     -prices topology/prices -out frontiers.jsonl
+
+$ matchbox relax -graph cloud-jgf.json -templates templates.jsonl \
+    -prices topology/prices -out relax.jsonl
+wrote 32078 relaxation rows to relax.jsonl in 5.6s
 ```
+
+`relax` measures the cost of specificity: for every request it drops each
+constraint (exact GPU model, GPU vendor, fabric requirement, CPU
+architecture) one at a time — and all together — and records what the
+fleet gives back: matched instances, native options, and the cheapest
+dollars per performance-hour. The tree is never relaxed, only the
+signature: loosening changes WHAT was asked for, never HOW MUCH.
 
 Inputs:
 

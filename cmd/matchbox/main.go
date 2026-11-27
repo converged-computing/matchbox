@@ -5,8 +5,14 @@
 //	                  [-matcher twostage]
 //	matchbox frontier -graph cloud-jgf.json -templates templates.jsonl \
 //	                  -prices topology/prices -out frontiers.jsonl
+//	matchbox relax    -graph cloud-jgf.json -templates templates.jsonl \
+//	                  -prices topology/prices -out relax.jsonl
 //	matchbox bench    -graph cloud-jgf.json -templates templates.jsonl \
 //	                  [-sample 2000]
+//
+// relax measures what every request gets back (instances, native
+// options, dollars) when each of its constraints is dropped, one at a
+// time and all together.
 //
 // bench runs every registered matching algorithm on the same workload,
 // reports wall time, and verifies they return identical answers.
@@ -32,7 +38,7 @@ import (
 func main() {
 	log.SetFlags(0)
 	if len(os.Args) < 2 {
-		log.Fatal("usage: matchbox <match|frontier|bench> [flags]")
+		log.Fatal("usage: matchbox <match|frontier|relax|bench> [flags]")
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
@@ -70,6 +76,8 @@ func main() {
 		runMatch(templates, instances, *matcherName)
 	case "frontier":
 		runFrontier(templates, instances, *out)
+	case "relax":
+		runRelax(templates, instances, *out)
 	case "bench":
 		runBench(templates, instances, *sample)
 	default:
