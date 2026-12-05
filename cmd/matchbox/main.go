@@ -50,7 +50,7 @@ func main() {
 	templatesPath := fs.String("templates", "templates.jsonl",
 		"request templates (JSONL)")
 	pricesDir := fs.String("prices", "", "directory of price snapshots")
-	out := fs.String("out", "", "output file (frontier: JSONL)")
+	out := fs.String("out", "", "output file (frontier, relax: JSONL; match: matched instances per template, JSON)")
 	matcherName := fs.String("matcher", "twostage",
 		"matching algorithm (see bench for the list)")
 	sample := fs.Int("sample", 2000,
@@ -83,7 +83,7 @@ func main() {
 
 	switch cmd {
 	case "match":
-		runMatch(templates, instances, *matcherName)
+		runMatch(templates, instances, *matcherName, *out)
 	case "frontier":
 		runFrontier(templates, instances, *out, *verify)
 	case "relax":
@@ -98,7 +98,7 @@ func main() {
 }
 
 func runMatch(templates []*shapes.Template, instances []*graph.Instance,
-	matcherName string) {
+	matcherName, out string) {
 	build, ok := match.Builders[matcherName]
 	if !ok {
 		log.Fatalf("unknown matcher %q (have: %v)", matcherName,
@@ -110,10 +110,46 @@ func runMatch(templates []*shapes.Template, instances []*graph.Instance,
 	}
 	t0 := time.Now()
 	matched := 0
+	// With -out, keep each distinct answer set once and point templates
+	// at it: most templates share a set, so the file stays small.
+	setIndex := map[string]int{}
+	var sets [][]int
+	templateSet := map[string]int{}
 	for _, t := range templates {
-		matched += len(m.Match(t))
+		hit := m.Match(t)
+		matched += len(hit)
+		if out == "" {
+			continue
+		}
+		key := fmt.Sprint(hit)
+		si, ok := setIndex[key]
+		if !ok {
+			si = len(sets)
+			setIndex[key] = si
+			if hit == nil {
+				hit = []int{}
+			}
+			sets = append(sets, hit)
+		}
+		templateSet[t.ID] = si
 	}
 	elapsed := time.Since(t0)
+	if out != "" {
+		names := make([]string, len(instances))
+		for i, in := range instances {
+			names[i] = in.ID
+		}
+		blob, err := json.Marshal(map[string]any{
+			"instances": names, "sets": sets, "template_set": templateSet})
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := os.WriteFile(out, blob, 0o644); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("wrote %d distinct answer sets for %d templates to %s\n",
+			len(sets), len(templateSet), out)
+	}
 	pairs := len(templates) * len(instances)
 	fmt.Printf("%s: pairs %d, matched %d", m.Name(), pairs, matched)
 	if ts, ok := m.(*match.TwoStage); ok {

@@ -38,14 +38,15 @@ sides, and matchbox computes it on the quotient: verdict-equivalence
 classes of instances (`graph.Classes`) times demand keys of requests
 (`score.GradeKey`), with answers fanned back out by bookkeeping.
 
-Measured on the real workload (32,078 request templates x 1,847 instance
-types): the fleet collapses to **546 classes**, the templates to **20,456
+Measured on the real workload (35,160 request templates x 1,847 instance
+types): the fleet collapses to **533 classes**, the templates to **22,743
 demand keys**, and work drops from O(templates x instances) to
-O(keys x classes). The full priced-frontier job goes from 5.9 s to
-**372 ms** (verified identical output, `-verify`), the relaxation sweep
-from 5.6 s to **864 ms**, and a *never-seen* request gets its complete
-priced frontier — grade 546 classes, build the curve, run three policies —
-in about **60 µs single-threaded**. The quotient also absorbs fleet
+O(keys x classes). The full priced-frontier job goes from 6.4 s to
+**410 ms** (verified identical output, `-verify`), the relaxation sweep
+from 5.7 s to **970 ms**, and a *never-seen* request gets its complete
+priced frontier — grade 533 classes, build the curve, run three policies —
+in about **50 µs single-threaded** (`GOMAXPROCS=1`; about 75 µs each when 16
+workers run at once). The quotient also absorbs fleet
 growth: adding a region or zone duplicates instance types, which adds
 class members, not classes, so dispatch latency stays flat as the graph
 multiplies.
@@ -66,7 +67,7 @@ dispatch policy (min cost, max native, min waste) is a point on the curve.
 $ go build ./cmd/matchbox
 
 $ matchbox match -graph cloud-jgf.json -templates templates.jsonl
-pairs 59248066: pruned 43308806 (73.1%), matched 15939260, exact stage overturned 0
+pairs 64940520, matched 17393401, pruned 47547119 (73.2%), exact stage overturned 0
 prune+verify wall time 1.13s (52.4M pairs/s)
 
 $ matchbox frontier -graph cloud-jgf.json -templates templates.jsonl \
@@ -152,14 +153,14 @@ $ matchbox bench ... -sample 200 -matchers exhaustive,quotient,twostage,duckdb,v
 all matchers agree on every template
 ```
 
-Per request, that is ~2.4 ms (DuckDB, matching only) and ~9.4 ms (VF2,
-matching only) against the quotient engine's ~60 µs for a *complete
+Per request, that is ~2.4 ms (DuckDB, matching only) and ~9.6 ms (VF2,
+matching only) against the quotient engine's ~50 µs for a *complete
 priced frontier*. Batch mode: `matchbox export` writes the match inputs,
-and `baselines/duckdb_join.py` computes all 59.2M pairs as one SQL join —
-3.1 s as naively phrased, 465 ms after the reasonable hand optimization
+and `baselines/duckdb_join.py` computes all 64.9M pairs as one SQL join —
+3.5 s as naively phrased, 449 ms after the reasonable hand optimization
 (precompute gpu-eligible sums per distinct vendor/floor combination,
 which is the quotient idea rediscovered in SQL); both return exactly
-15,939,260 pairs. Subgraph isomorphism needs more help: counts must
+17,393,401 pairs. Subgraph isomorphism needs more help: counts must
 become unit vertices, and ordered constraints (capability floors, arch
 wildcards, memory quantities) must be pre-resolved into labels because
 iso has only label equality. Worse, VF2 cannot refuse a
